@@ -1,7 +1,6 @@
 #!/bin/bash
 set -e
 
-# 1. Get GPU ID
 GPU_ID=$(lspci -nn -d 10de: | grep -E "VGA|3D" | head -n1 | grep -oP '(?<=\[10de:)[0-9a-fA-F]{4}(?=\])' || true)
 
 if [[ -z "$GPU_ID" ]]; then
@@ -11,40 +10,51 @@ fi
 
 echo "[*] Found NVIDIA ID: $GPU_ID"
 
-# 2. Kill the conflicts
-echo "[*] Removing conflicting open-driver packages..."
-sudo pacman -Rdd --noconfirm libxnvctrl linux-cachyos-nvidia-open linux-cachyos-lts-nvidia-open nvidia-open-dkms 2>/dev/null || true
-
-# 3. Patch the file
-if ! grep -q "$GPU_ID" /var/lib/chwd/ids/nvidia-580.ids; then
-    echo "[*] Patching chwd ID list..."
-    if [ -n "$(tail -c1 /var/lib/chwd/ids/nvidia-580.ids)" ]; then
-        sudo sh -c "echo >> /var/lib/chwd/ids/nvidia-580.ids"
-    fi
-    sudo sed -i "\$a $GPU_ID" /var/lib/chwd/ids/nvidia-580.ids
-else
-    echo "[*] GPU ID already present in 580 list."
+echo "[*] Removing CachyOS/580xx NVIDIA packages that conflict with the official open DKMS module..."
+CONFLICTING_PACKAGES=$(pacman -Qq 2>/dev/null | grep -E '^(linux-cachyos.*-nvidia(-open)?|nvidia-580xx-dkms|nvidia-dkms|nvidia)$' || true)
+if [[ -n "$CONFLICTING_PACKAGES" ]]; then
+    sudo pacman -Rns --noconfirm $CONFLICTING_PACKAGES
 fi
 
-# 4. Remove old profile
-echo "[*] Removing old chwd profile..."
-sudo chwd -r nvidia-open-dkms --noconfirm || true
+echo "[*] Installing kernel headers for installed CachyOS kernels..."
+mapfile -t CACHYOS_KERNELS < <(pacman -Qq 2>/dev/null | grep -E '^linux-cachyos($|-)' | grep -Ev '(-headers|-nvidia|-zfs)$' || true)
+for kernel in "${CACHYOS_KERNELS[@]}"; do
+    header_package="${kernel}-headers"
+    if pacman -Si "$header_package" &>/dev/null; then
+        sudo pacman -S --needed --noconfirm "$header_package"
+    else
+        echo "[!] Header package not found for $kernel; DKMS may fail for this kernel."
+    fi
+done
 
-# 5. Install new profile
-echo "[*] Installing 580xx proprietary profile..."
-sudo chwd -a
+echo "[*] Installing official NVIDIA open kernel modules..."
+sudo pacman -S --needed --noconfirm \
+    nvidia-open-dkms \
+    nvidia-utils \
+    lib32-nvidia-utils \
+    nvidia-settings \
+    egl-wayland \
+    libva-nvidia-driver \
+    libva-utils
 
-# 6. Install VA-API utils
-sudo pacman -S --needed --noconfirm libva-utils
+echo "[*] Enabling NVIDIA DRM modeset..."
+sudo mkdir -p /etc/modprobe.d
+echo 'options nvidia_drm modeset=1 fbdev=1' | sudo tee /etc/modprobe.d/nvidia.conf >/dev/null
 
-# 7. Add NVIDIA environment variables for UWSM
-cat >>$HOME/.config/uwsm/env <<'EOF'
+echo "[*] Updating initramfs..."
+sudo mkinitcpio -P
 
-# NVIDIA
+echo "[*] Adding NVIDIA environment variables for UWSM..."
+mkdir -p "$HOME/.config/uwsm"
+touch "$HOME/.config/uwsm/env"
+if ! grep -q '^# NVIDIA open driver$' "$HOME/.config/uwsm/env"; then
+    cat >>"$HOME/.config/uwsm/env" <<'EOF'
+
+# NVIDIA open driver
 export LIBVA_DRIVER_NAME=nvidia
 export GBM_BACKEND=nvidia-drm
 export __GLX_VENDOR_LIBRARY_NAME=nvidia
 export NVD_BACKEND=direct
 export MOZ_DISABLE_RDD_SANDBOX=1
-export CUDA_DISABLE_PERF_BOOST=1
 EOF
+fi
